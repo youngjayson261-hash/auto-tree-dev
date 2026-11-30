@@ -1473,6 +1473,14 @@ class TreeSpecConfig:
     # output right before the model executes the step. The executed step is
     # bit-identical to a synchronous readback; only the host-side wait moves.
     budget_placeholder_schedule: bool = False
+    # Truth dispatch (v4): keep the full-width placeholder publication, but
+    # resolve the true width inside the worker's gather_batch_req_state -
+    # after the upstream gather, before graph dispatch - instead of patching
+    # the scheduler output at execute_model entry. The wait for the device
+    # packet is then masked by the device execution already in flight, and
+    # graph dispatch downgrades to the smallest covering gear on its own.
+    # Requires budget_placeholder_schedule; off by default.
+    budget_truth_dispatch: bool = False
 
     @property
     def confidence_verification_requested(self) -> bool:
@@ -1505,6 +1513,13 @@ class TreeSpecConfig:
             raise ValueError(
                 "tree_spec_config.budget_placeholder_schedule requires "
                 "verification_policy='confidence' with verification_threshold > 0"
+            )
+        if type(self.budget_truth_dispatch) is not bool:
+            raise ValueError("tree_spec_config.budget_truth_dispatch must be a bool")
+        if self.budget_truth_dispatch and not self.budget_placeholder_schedule:
+            raise ValueError(
+                "tree_spec_config.budget_truth_dispatch requires "
+                "budget_placeholder_schedule=True"
             )
         if self.enabled and (self.budget is None or self.topk is None):
             raise ValueError("tree_spec_config.budget and topk are required when enabled")

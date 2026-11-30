@@ -52,6 +52,7 @@ class TreeDraftTokensHandler(DraftTokensHandler):
         threshold: float = 0.0,
         budget_stats=None,
         budget_placeholder_schedule: bool = False,
+        budget_truth_dispatch: bool = False,
     ) -> None:
         validate_policy_config(verification_policy, threshold)
         super().__init__(device)
@@ -62,6 +63,13 @@ class TreeDraftTokensHandler(DraftTokensHandler):
         self._pending_budget: _PendingBudget | None = None
         self._budget_sealed = False
         self._placeholder_mode = budget_placeholder_schedule is True
+        if budget_truth_dispatch and not self._placeholder_mode:
+            raise ValueError("budget_truth_dispatch requires budget_placeholder_schedule")
+        # Truth dispatch (v4): the placeholder publication stands as the
+        # capacity schedule, and the true width is resolved inside the model
+        # runner's gather_batch_req_state instead of patching the scheduler
+        # output at execute_model entry.
+        self._truth_dispatch = budget_truth_dispatch is True
         self._placeholder_outstanding: _PendingBudget | None = None
         # Per-step true-width trace (env-gated): every delivery/patch appends
         # one jsonl row per request so true acceptance rates can be computed
@@ -83,6 +91,12 @@ class TreeDraftTokensHandler(DraftTokensHandler):
         if self._budget_enabled:
             self._budget_cpu = torch.empty((req_states.max_num_reqs, 2), dtype=torch.int32, pin_memory=True)
             self._budget_produced = torch.npu.Event()
+
+    @property
+    def truth_dispatch_enabled(self) -> bool:
+        """Whether the true width is resolved at gather time (v4) instead of
+        being patched into the scheduler output at execute_model entry."""
+        return self._truth_dispatch
 
     def set_draft_tokens(self, input_batch: InputBatch, draft_tokens: torch.Tensor) -> None:
         if self._budget_enabled:
@@ -137,8 +151,10 @@ class TreeDraftTokensHandler(DraftTokensHandler):
         if self._placeholder_mode:
             # Publish the full tree width without reading the device packet:
             # the engine and scheduler never block on the current step's
-            # production. ``resolve_placeholder_budget`` patches the true width
-            # into the scheduler output right before the step executes, so the
+            # production. The publication is the capacity schedule (v4): the
+            # true width is resolved before the step executes - patched into
+            # the scheduler output at execute_model entry by default, or read
+            # inside gather_batch_req_state in truth-dispatch mode - so the
             # executed shapes stay bit-identical to the synchronous path. The
             # packet D2H enqueued at seal time keeps overlapping underneath.
             if self._placeholder_outstanding is not None:
@@ -181,8 +197,15 @@ class TreeDraftTokensHandler(DraftTokensHandler):
         all observe the same per-request widths as a synchronous readback —
         the placeholder value is a start permit only and never reaches
         execution. Returns the patch wait in seconds (telemetry). No-op when
-        no placeholder publication is outstanding.
+        no placeholder publication is outstanding, and no-op in truth-dispatch
+        mode, where ``resolve_truth_budget`` consumes the publication inside
+        gather_batch_req_state instead.
         """
+        if self._truth_dispatch:
+            # Keep the publication outstanding for resolve_truth_budget; the
+            # entry-point patch stays unused so the device wait moves off the
+            # execute_model entry and under the in-flight device execution.
+            return 0.0
         outstanding = self._placeholder_outstanding
         if outstanding is None:
             return 0.0
@@ -248,6 +271,66 @@ class TreeDraftTokensHandler(DraftTokensHandler):
             self._pending_budget = None
             self._budget_sealed = False
         return wait_s
+
+    def resolve_truth_budget(self) -> list[tuple[str, int, int]] | None:
+        """Resolve the true confidence width without touching scheduler shapes.
+
+        Truth-dispatch (v4) counterpart of ``resolve_placeholder_budget``: the
+        model runner calls this inside ``gather_batch_req_state``, after the
+        upstream gather and before graph dispatch, so the wait for the packet
+        copy is masked by the device execution already in flight. Only the
+        layout/slot validation and the ``tree_next_budget_cpu`` truth-channel
+        write happen here; the caller truncates the capacity shapes in place.
+        Returns the accepted ``(req_id, slot, budget)`` rows, or None when no
+        placeholder publication is outstanding. LAYOUT_ERROR still raises
+        before launch, exactly like the synchronous path.
+        """
+        outstanding = self._placeholder_outstanding
+        if outstanding is None:
+            return None
+        self._placeholder_outstanding = None
+        # The packet copy was enqueued a full engine handoff ago (seal of the
+        # producing step); by the time the runner reaches gather the device
+        # has finished the production, so this synchronize returns immediately
+        # in steady state.
+        wait_start = time.perf_counter()
+        rows = self._read_budget_rows(outstanding)
+        wait_s = time.perf_counter() - wait_start
+        t0 = time.perf_counter() if self._timing_trace_path else None
+        try:
+            full = self.speculator.budget
+            accepted = []
+            for req_id, slot, (budget, status) in zip(outstanding.req_ids, outstanding.slots, rows):
+                status = PolicyStatus(status)
+                if status == PolicyStatus.LAYOUT_ERROR or not 0 <= budget <= full:
+                    raise ValueError("invalid confidence budget or tree layout")
+                current_slot = self.req_states.req_id_to_index.get(req_id)
+                if current_slot is None:
+                    continue
+                if current_slot != slot:
+                    raise RuntimeError("confidence request slot changed before publication")
+                accepted.append((req_id, slot, budget))
+            for _, slot, budget in accepted:
+                self.req_states.tree_next_budget_cpu[slot] = budget
+            if self._budget_stats is not None and self._budget_stats.enabled:
+                self._budget_stats.record_budget_delivery(
+                    self.speculator.tree_builder, outstanding.req_ids, rows, accepted
+                )
+            if t0 is not None:
+                self._timing_pending["patch_work_ms"] = (time.perf_counter() - t0) * 1e3
+                t0 = time.perf_counter()
+            self._record_width_rows(outstanding, rows, accepted, "truth")
+            if t0 is not None:
+                self._timing_pending["trace_ms"] = (time.perf_counter() - t0) * 1e3
+                t0 = time.perf_counter()
+            self._publish_width_patch(accepted)
+            if t0 is not None:
+                self._timing_pending["handoff_ms"] = (time.perf_counter() - t0) * 1e3
+            self._flush_timing_row(outstanding, accepted, "truth", wait_s)
+        finally:
+            self._pending_budget = None
+            self._budget_sealed = False
+        return accepted
 
     @staticmethod
     def _trace_rank_zero() -> bool:

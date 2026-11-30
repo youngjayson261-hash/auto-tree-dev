@@ -56,6 +56,7 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -147,6 +148,66 @@ from vllm_ascend.worker.v2.utils import (
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
+
+
+def _narrow_tree_capacity_shapes(
+    scheduler_output: SchedulerOutput,
+    batch_state: BatchReqState,
+    uniform_token_count: int | None,
+    accepted: list[tuple[str, int, int]],
+    full: int,
+) -> tuple[BatchReqState, int | None]:
+    """Narrow a capacity-scheduled tree-verify batch to the true widths.
+
+    The scheduler published full-width placeholder drafts (capacity 1+S per
+    request); ``accepted`` carries this step's true per-request widths. The
+    scheduler output is truncated in place and the batch state gathered from
+    the capacity shapes is narrowed to match, so graph dispatch and input
+    preparation observe bit-identical shapes to the synchronous readback path.
+    """
+    spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+    num_scheduled = scheduler_output.num_scheduled_tokens
+    truncated: dict[str, int] = {}
+    total_delta = 0
+    for req_id, _slot, budget in accepted:
+        placeholder = spec_tokens.get(req_id)
+        if placeholder is None:
+            # The draft is no longer scheduled (e.g. preempted between
+            # publication and execution); the width is simply unused.
+            continue
+        if len(placeholder) != full or any(token != -1 for token in placeholder):
+            raise RuntimeError("confidence placeholder publication corrupted before dispatch")
+        if budget == full:
+            continue
+        del placeholder[budget:]
+        if num_scheduled.get(req_id) != 1 + full:
+            raise RuntimeError("confidence placeholder accounting drifted before dispatch")
+        num_scheduled[req_id] = 1 + budget
+        truncated[req_id] = budget
+        total_delta += full - budget
+    if not truncated:
+        return batch_state, uniform_token_count
+    scheduler_output.total_num_scheduled_tokens -= total_delta
+    # The upstream gather built capacity shapes; narrow them to the truth
+    # widths so dispatch and input preparation see the synchronous-path batch.
+    num_scheduled_np = batch_state.num_scheduled_tokens
+    num_draft_np = batch_state.num_draft_tokens_np
+    for pos, req_id in enumerate(batch_state.req_ids):
+        budget = truncated.get(req_id)
+        if budget is None:
+            continue
+        num_scheduled_np[pos] = 1 + budget
+        if num_draft_np is not None:
+            num_draft_np[pos] = budget
+    num_tokens = batch_state.num_tokens - total_delta
+    batch_state = batch_state._replace(num_tokens=num_tokens)
+    uniform_token_count = get_uniform_decode_token_count(
+        len(batch_state.req_ids),
+        num_tokens,
+        int(num_scheduled_np.max()),
+        batch_state.decode_graph_eligible,
+    )
+    return batch_state, uniform_token_count
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -289,6 +350,9 @@ class NPUModelRunner(GPUModelRunner):
                     budget_stats=self.speculator.tree_budget_stats,
                     budget_placeholder_schedule=getattr(
                         self.ascend_config.tree_spec_config, "budget_placeholder_schedule", False
+                    ),
+                    budget_truth_dispatch=getattr(
+                        self.ascend_config.tree_spec_config, "budget_truth_dispatch", False
                     ),
                 )
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
@@ -1135,10 +1199,19 @@ class NPUModelRunner(GPUModelRunner):
             # Confidence placeholder scheduling: patch the true budget width
             # into the scheduler output before the upstream flow reads it, so
             # graph dispatch and input preparation observe synchronous-path
-            # shapes. No-op when the mode is off or nothing is outstanding.
+            # shapes. No-op when the mode is off or nothing is outstanding;
+            # also a no-op in truth-dispatch mode, where the width is resolved
+            # inside gather_batch_req_state instead.
             resolve_placeholder = getattr(self.draft_tokens_handler, "resolve_placeholder_budget", None)
             if resolve_placeholder is not None:
                 resolve_placeholder(scheduler_output)
+            # Truth dispatch (v4): a zero-token step returns before gather, so
+            # consume any outstanding publication here to keep it from leaking
+            # into the next step's publication. No-op in legacy patch mode.
+            if scheduler_output.total_num_scheduled_tokens == 0:
+                resolve_truth = getattr(self.draft_tokens_handler, "resolve_truth_budget", None)
+                if resolve_truth is not None:
+                    resolve_truth()
         profiling_config = self.ascend_config.scheduler_config.profiling_chunk_config
         execution_start_time = _start_profiling_chunk_timing(
             profiling_config,
@@ -1286,6 +1359,10 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        if batch_state is not None:
+            batch_state, uniform_token_count = self._apply_tree_truth_budget(
+                scheduler_output, batch_state, uniform_token_count
+            )
         from vllm_ascend.worker.v2.spec_decode.tree.prefix_graph import (
             prefix_graph_configured,
             prefix_graph_runtime_proven,
@@ -1318,6 +1395,28 @@ class NPUModelRunner(GPUModelRunner):
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
         return batch_state, uniform_token_count
+
+    def _apply_tree_truth_budget(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_state: BatchReqState,
+        uniform_token_count: int | None,
+    ) -> tuple[BatchReqState, int | None]:
+        """Truth dispatch (v4): resolve the true confidence width after the
+        upstream gather and narrow the capacity shapes in place, so graph
+        dispatch and input preparation observe the same per-request widths as
+        the synchronous readback. No-op unless the draft token handler runs in
+        truth-dispatch mode with an outstanding placeholder publication.
+        """
+        resolve_truth = getattr(self.draft_tokens_handler, "resolve_truth_budget", None)
+        if resolve_truth is None:
+            return batch_state, uniform_token_count
+        accepted = resolve_truth()
+        if not accepted:
+            return batch_state, uniform_token_count
+        return _narrow_tree_capacity_shapes(
+            scheduler_output, batch_state, uniform_token_count, accepted, self.speculator.budget
+        )
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
         # Eager dispatch keeps per-rank token counts; the cross-DP o_proj/MLP exchanges would desync.

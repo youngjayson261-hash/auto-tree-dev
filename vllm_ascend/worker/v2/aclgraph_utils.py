@@ -213,6 +213,13 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         if self.breakable_cg_runner is None:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config)
 
+    def _tree_truth_dispatch_enabled(self) -> bool:
+        cached = getattr(self, "_tree_truth_dispatch_cfg", None)
+        if cached is None:
+            tree = (getattr(self.vllm_config, "additional_config", None) or {}).get("tree_spec_config") or {}
+            cached = self._tree_truth_dispatch_cfg = tree.get("budget_truth_dispatch") is True
+        return cached
+
     def dispatch(
         self,
         num_reqs: int,
@@ -239,6 +246,14 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 )
             if num_reqs != 1 or num_active_loras != 0 or num_ubatches != 1:
                 raise RuntimeError("prefix tree graph requires one request without LoRA or microbatches")
+            if max_query_len is not None and max_query_len > num_tokens and self._tree_truth_dispatch_enabled():
+                # Truth dispatch (v4): the scheduler publishes the capacity
+                # width, so the max_query_len the upstream runner extracted
+                # before gather is the placeholder width, not the true query
+                # length. For this single-request batch the true query length
+                # is exactly num_tokens; clamp the stale bound so the smallest
+                # covering gear stays dispatch-compatible.
+                max_query_len = num_tokens
             desc = super().dispatch(
                 num_reqs,
                 num_tokens,
