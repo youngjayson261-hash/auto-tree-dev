@@ -1448,8 +1448,7 @@ class NPUModelRunner(GPUModelRunner):
         if not enabled:
             return
         handler = getattr(self, "draft_tokens_handler", None)
-        truth_dispatch = getattr(handler, "truth_dispatch_enabled", None)
-        if truth_dispatch is None or not truth_dispatch():
+        if not getattr(handler, "truth_dispatch_enabled", False):
             return
         if self.pcp_manager is not None or self.adaptive_verification is not None:
             return
