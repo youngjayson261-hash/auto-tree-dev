@@ -16,6 +16,8 @@
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+import os
+
 import numpy as np
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -2048,7 +2050,11 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         ) = self._tree_input_layouts[int(active)]
         self._using_full_tree_inputs = active
         self._spec_verify_plan_views = None
-        self._full_tree_metadata = None
+        # Keep ``_full_tree_metadata`` across layout toggles: the descriptor
+        # references the original (active=True) buffers, which nothing writes
+        # while inactive (cropped builds use the swapped copies), and every
+        # shared buffer it references is rewritten by the refresh before
+        # replay. Capture/prefill/idle builds still clear it via build().
 
     def try_refresh_tree_group(
         self,
@@ -2100,15 +2106,39 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             and tree.page_batch is not None
             and tree.page_batch.add(tree.init_state_columns, table, self, metadata)
         ):
+            self._full_tree_request_id = tree.request_id
             return metadata
         pages = table[:1, : tree.slots]
         init_pages = tree.bind_init_state_indices(pages)
         metadata.spec_state_indices_tensor.copy_(pages)
         spec.init_state_indices.copy_(init_pages)
-        if not self._using_full_tree_inputs:
-            chunk = spec.verify_plan.chunks[0]
-            chunk.state_indices.copy_(pages[0])
-            chunk.init_state_indices.copy_(init_pages[0])
+        # A cropped refresh rewrote the query span, the packed token order and
+        # the sequence lengths in these shared buffers. Restore the full-width
+        # values so this descriptor stays valid across mode switches.
+        self.spec_query_start_loc[1].fill_(tree.slots)
+        if self.spec_actual_seq_lengths is not None:
+            self.spec_actual_seq_lengths[1].fill_(tree.slots)
+        if self._cropped_spec_token_arange is None:
+            self._cropped_spec_token_arange = torch.arange(
+                self.spec_tree_slots, dtype=torch.int32, device=pages.device
+            )
+        self.spec_token_indx[: tree.slots].copy_(self._cropped_spec_token_arange[: tree.slots])
+        # Always rebind: the plan encodes the request's state-page mapping,
+        # which is only guaranteed fresh right after a same-mode build. A
+        # cropped phase (or a request switch) between two full verifies may
+        # reallocate state pages, so skipping the rebind on the fast path
+        # risks replaying a plan bound to stale pages.
+        if spec.verify_plan is not None:
+            plan = tree.bind_and_copy_into(
+                metadata.spec_state_indices_tensor,
+                spec.init_state_indices,
+                tree.slots,
+                self.spec_verify_plan_buffers,
+                getattr(self, '_full_verify_plan_views', None),
+            )
+            self._full_verify_plan_views = plan
+            spec.verify_plan = plan
+        self._full_tree_request_id = tree.request_id
         return self._finalize_metadata(metadata)
 
     def _can_reuse_cropped_tree_metadata(
@@ -2196,6 +2226,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                     )
                     self._spec_verify_plan_views = plan_views
                 spec.verify_plan = plan_views
+            self._cropped_tree_request_id = tree.request_id
             return metadata
         metadata.num_accepted_tokens.copy_(accepted)
         metadata.spec_state_indices_tensor.copy_(tree.bind_state_indices(pages))
@@ -2227,6 +2258,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             )
             self._spec_verify_plan_views = plan
             spec.verify_plan = plan
+        self._cropped_tree_request_id = tree.request_id
         return self._finalize_metadata(metadata)
 
     def build(
@@ -2260,14 +2292,31 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 common_attn_metadata, shared_gdn_tree, num_accepted_tokens, num_decode_draft_tokens_cpu, num_actual_reqs
             )
         )
+        if os.environ.get('VLLM_ASCEND_GDN_BUILD_DEBUG') and shared_gdn_tree is not None:
+            t = shared_gdn_tree
+            cam = common_attn_metadata
+            try:
+                qsl = tuple(common_attn_metadata.query_start_loc_cpu.numpy())
+            except Exception:
+                qsl = None
+            try:
+                dw = int(num_decode_draft_tokens_cpu.numpy()[0]) if num_decode_draft_tokens_cpu is not None else None
+            except Exception:
+                dw = None
+            print(
+                f'[GDNBUILD] req={t.request_id} qw={t.query_width} gc={t.graph_capacity} slots={t.slots} '
+                f'nat={cam.num_actual_tokens} mql={cam.max_query_len} qsl={qsl} dw={dw} '
+                f'complete={complete} cropped={cropped} fullC={self._full_tree_metadata is not None} '
+                f'cropC={self._cropped_tree_metadata is not None} usingFull={self._using_full_tree_inputs}',
+                flush=True,
+            )
         # Worker dispatch enqueues the previous target, tree publication and
         # these dynamic writes in order on the same compute stream, including
         # when the scheduler has already queued the next 33-slot descriptor.
-        if (
-            complete
-            and self._full_tree_metadata is not None
-            and self._full_tree_request_id == shared_gdn_tree.request_id
-        ):
+        if complete and self._full_tree_metadata is not None:
+            # Cross-request reuse is safe: the refresh rewrites every
+            # data-dependent field (and rebinds the verify plan when the
+            # request changed or the buffers were swapped).
             return self._refresh_full_tree_metadata(
                 self._full_tree_metadata,
                 common_attn_metadata.block_table_tensor,
@@ -2279,7 +2328,6 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             cropped
             and not self._using_full_tree_inputs
             and self._cropped_tree_metadata is not None
-            and self._cropped_tree_request_id == shared_gdn_tree.request_id
         ):
             return self._refresh_cropped_tree_metadata(
                 self._cropped_tree_metadata,
@@ -2290,8 +2338,13 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             )
         # A prefill, idle row or another graph shape can overwrite the same
         # stable buffers. Reinitialize them on the next complete verify.
-        self._full_tree_metadata = None
-        self._cropped_tree_metadata = None
+        # Tree-verify builds (complete or cropped) only rewrite this group's
+        # stable buffers with values that each mode's refresh rewrites before
+        # replay, so the other mode's cached descriptor stays structurally
+        # valid across full/cropped mode switches.
+        if shared_gdn_tree is None or common_prefix_len != 0:
+            self._full_tree_metadata = None
+            self._cropped_tree_metadata = None
         metadata = super().build(
             common_prefix_len,
             common_attn_metadata,
