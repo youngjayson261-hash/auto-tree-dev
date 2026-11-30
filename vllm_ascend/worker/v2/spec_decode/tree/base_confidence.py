@@ -3,6 +3,7 @@
 """Confidence sources and shared path accumulation for tree candidates."""
 
 from abc import ABC, abstractmethod
+import os
 from dataclasses import dataclass
 
 import torch
@@ -55,6 +56,9 @@ class ConfidenceContext(ABC):
             or valid.device != device
         ):
             raise TreeLayoutError("confidence frontier/mask mismatch")
+        fused = _try_fused_candidates(self, token_ids, frontier, valid, slot, edge_scores)
+        if fused is not None:
+            return fused
         edge = self.edge_log_probs(token_ids, edge_scores, slot)
         paths = self.path_scores.gather(1, frontier).unsqueeze(-1) + edge
         flat = paths.masked_fill(~valid.unsqueeze(0), -torch.inf).reshape(rows, width * count)
@@ -180,3 +184,88 @@ def prepare_base_confidence(
     log_normalizers = torch.logsumexp(logits.float(), dim=-1)
     summary.invalid_scores.copy_((~torch.isfinite(log_normalizers)).any(dim=-1))
     return BaseConfidenceContext(logits, log_normalizers, path_scores, summary)
+
+_FUSED_WARNED = False
+
+
+def _fused_flat_scratch(ctx, rows: int, cols: int, device) -> torch.Tensor:
+    """Lazily allocate the per-context flat candidate buffer (widths are
+    constant across rounds, so it is allocated once and reused)."""
+    buf = getattr(ctx, "_flat_scratch", None)
+    if buf is None or buf.shape[0] != rows or buf.shape[1] < cols or buf.device != device:
+        buf = torch.empty((rows, cols), dtype=torch.float32, device=device)
+        object.__setattr__(ctx, "_flat_scratch", buf)
+    return buf[:, :cols]
+
+
+def _try_fused_candidates(ctx, token_ids, frontier, valid, slot, edge_scores=None):
+    """Single-launch fused path for confidence on NPU; None = fallback.
+
+    Bit-identical to the Torch chain below (exact FP32 gathers/adds/compares,
+    order-free max/any). Both confidence sources are served: base gathers the
+    edge logits and subtracts the logsumexp normalizer, scorer consumes the
+    precomputed per-candidate log probabilities. Malformed scorer edges raise
+    the same TreeLayoutError as the reference path instead of falling back.
+    Set VLLM_ASCEND_TREE_CONFIDENCE_FUSED=0 to disable.
+    """
+    global _FUSED_WARNED
+    if os.environ.get("VLLM_ASCEND_TREE_CONFIDENCE_FUSED", "1") != "1":
+        return None
+    base_mode = isinstance(ctx, BaseConfidenceContext)
+    scorer_mode = isinstance(ctx, ScorerConfidenceContext)
+    if not (base_mode or scorer_mode):
+        return None
+    if token_ids.device.type != "npu":
+        return None
+    if scorer_mode:
+        if (
+            not isinstance(edge_scores, torch.Tensor)
+            or edge_scores.shape != token_ids.shape
+            or not edge_scores.is_floating_point()
+            or edge_scores.device != ctx.path_scores.device
+        ):
+            raise TreeLayoutError("scorer-confidence edge shape/dtype/device mismatch")
+        if edge_scores.stride(-1) != 1:
+            return None
+        logits = log_normalizers = None
+    else:
+        edge_scores = None
+        if ctx.logits.stride(-1) != 1 or ctx.log_normalizers.stride(-1) != 1:
+            return None
+        logits = ctx.logits
+        log_normalizers = ctx.log_normalizers
+    if token_ids.stride(-1) != 1 or frontier.stride(-1) != 1:
+        return None
+    try:
+        from vllm_ascend.ops.triton.spec_decode.tree.confidence_candidates import (
+            fused_confidence_candidates,
+        )
+    except Exception:
+        return None
+    rows, width, count = token_ids.shape
+    flat = _fused_flat_scratch(ctx, rows, width * count, token_ids.device)
+    try:
+        fused_confidence_candidates(
+            logits,
+            log_normalizers,
+            edge_scores,
+            ctx.path_scores,
+            token_ids,
+            frontier,
+            valid,
+            slot,
+            flat,
+            ctx.summary.max_path_logp,
+            ctx.summary.valid_depths,
+            ctx.summary.invalid_scores,
+        )
+    except Exception as exc:  # pragma: no cover - depends on device runtime
+        if not _FUSED_WARNED:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "fused confidence candidates unavailable, using torch path: %s", exc
+            )
+            _FUSED_WARNED = True
+        return None
+    return flat
