@@ -19,6 +19,7 @@
 
 import inspect
 import logging
+import os
 import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
@@ -1359,7 +1360,12 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        # Capacity prerun (v5): the flag is consumed by prepare_attn of the
+        # same step; reset it per gather so an aborted step can never leak a
+        # stale prerun into a later batch.
+        self._capacity_prerun_ok = False
         if batch_state is not None:
+            self._prerun_capacity_prepare(scheduler_output, batch_state, dummy_run)
             batch_state, uniform_token_count = self._apply_tree_truth_budget(
                 scheduler_output, batch_state, uniform_token_count
             )
@@ -1416,6 +1422,119 @@ class NPUModelRunner(GPUModelRunner):
             return batch_state, uniform_token_count
         return _narrow_tree_capacity_shapes(
             scheduler_output, batch_state, uniform_token_count, accepted, self.speculator.budget
+        )
+
+    def _prerun_capacity_prepare(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_state: BatchReqState,
+        dummy_run: bool,
+    ) -> None:
+        """Capacity prerun (v5): launch the width-independent prepare work
+        (fused spec prep, block-table gather, slot mappings) at the scheduled
+        capacity BEFORE the truth-budget readback, so the device wait for the
+        true confidence width overlaps useful host launches. The truth width
+        is a prefix of the capacity layout, so the later truth-phase fused
+        prep rewrites the live rows idempotently and prepare_attn only
+        patches the slot-mapping padding tail. No-op unless truth dispatch is
+        active with a decode-only batch whose drafts are all full-width
+        confidence placeholders.
+        """
+        if dummy_run or batch_state.has_prefill:
+            return
+        enabled = getattr(self, "_capacity_prerun_enabled", None)
+        if enabled is None:
+            enabled = self._capacity_prerun_enabled = os.environ.get("VLLM_ASCEND_TREE_CAPACITY_PRERUN", "1") == "1"
+        if not enabled:
+            return
+        handler = getattr(self, "draft_tokens_handler", None)
+        truth_dispatch = getattr(handler, "truth_dispatch_enabled", None)
+        if truth_dispatch is None or not truth_dispatch():
+            return
+        if self.pcp_manager is not None or self.adaptive_verification is not None:
+            return
+        spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+        req_ids = batch_state.req_ids
+        budget = getattr(getattr(self, "speculator", None), "budget", None)
+        if not spec_tokens or budget is None:
+            return
+        for req_id in req_ids:
+            placeholder = spec_tokens.get(req_id)
+            if placeholder is None or len(placeholder) != budget or any(token != -1 for token in placeholder):
+                return
+        tree_depths = self.req_states.tree_depths if dflash_tree_spec_enabled(self.vllm_config) else None
+        tree_cfg = self.ascend_config.tree_spec_config
+        if tree_depths is None or tree_cfg.topk is None or tree_cfg.topk <= 1:
+            return
+        try:
+            from vllm.triton_utils import triton
+
+            from vllm_ascend.ops.triton.spec_decode.fused_spec_prep import (
+                launch_fused_tree_spec_prep,
+            )
+        except ImportError:
+            return
+        try:
+            num_reqs = len(req_ids)
+            capacity = 1 + budget
+            num_bonus = self.model_state.num_new_sampled_tokens_per_step
+            idx_mapping = async_copy_to_gpu(batch_state.idx_mapping_np, device=self.device)
+            cache = getattr(self, "_capacity_prerun_meta", None)
+            key = (num_reqs, capacity, num_bonus)
+            if cache is None or cache[0] != key:
+                query_start_loc = torch.arange(num_reqs + 1, dtype=torch.int32, device=self.device) * capacity
+                cu_num_logits = torch.arange(num_reqs + 1, dtype=torch.int32, device=self.device) * (num_bonus + budget)
+                cache = (key, query_start_loc, cu_num_logits)
+                self._capacity_prerun_meta = cache
+            _, query_start_loc, cu_num_logits = cache
+            launch_fused_tree_spec_prep(
+                idx_mapping,
+                cu_num_logits,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.req_states.prefill_len.gpu,
+                self.req_states.last_sampled_tokens,
+                self.req_states.draft_tokens,
+                tree_depths,
+                self.input_buffers.positions,
+                self.input_buffers.slot_positions,
+                self.input_buffers.seq_lens,
+                self.input_buffers.input_ids,
+                num_reqs * (num_bonus + budget),
+                num_bonus,
+                block_t=triton.next_power_of_2(self.decode_query_len),
+            )
+            self.block_tables.gather_block_tables(idx_mapping, num_reqs_padded=num_reqs)
+            self.block_tables.compute_slot_mappings(
+                idx_mapping,
+                query_start_loc,
+                self.input_buffers.slot_positions,
+                num_tokens_padded=num_reqs * capacity,
+            )
+            self._capacity_prerun_key = key
+            self._capacity_prerun_ok = True
+        except Exception:
+            # Degrade to the normal truth-phase prepare; the prerun buffers
+            # are rewritten by the truth-phase kernels before use.
+            logger.warning(
+                "tree capacity prepare prerun failed; falling back to the truth-phase prepare",
+                exc_info=True,
+            )
+            self._capacity_prerun_ok = False
+
+    def _capacity_prerun_matches(self, input_batch) -> bool:
+        """Whether prepare_attn may reuse the capacity prerun results for
+        this (narrowed) input batch."""
+        key = getattr(self, "_capacity_prerun_key", None)
+        if key is None:
+            return False
+        num_reqs, capacity, _num_bonus = key
+        capacity_tokens = num_reqs * capacity
+        return (
+            input_batch.num_reqs == num_reqs
+            and input_batch.num_tokens <= capacity_tokens
+            and input_batch.num_tokens_after_padding <= capacity_tokens
+            and input_batch.slot_positions is not None
         )
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
@@ -1849,6 +1968,31 @@ class NPUModelRunner(GPUModelRunner):
         """Use unique slot_positions for tree spec KV mapping; RoPE stays on positions."""
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
+
+        # Capacity prerun (v5): the prerun already gathered block tables and
+        # computed capacity-width slot mappings during the truth-budget wait;
+        # the truth width is a prefix of the capacity layout, so only the
+        # padding tail needs a patch instead of re-running both kernels.
+        prerun_ok = getattr(self, "_capacity_prerun_ok", False)
+        self._capacity_prerun_ok = False
+        if prerun_ok and self._capacity_prerun_matches(input_batch):
+            from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+            num_reqs_padded = input_batch.num_reqs_after_padding
+            block_tables = tuple(table[:num_reqs_padded] for table in self.block_tables.input_block_tables)
+            if num_reqs_padded > input_batch.num_reqs:
+                # Mirror the gather's zero-filled padding rows for FULL-mode
+                # padded request slots (the prerun only gathered live rows).
+                for table in block_tables:
+                    table[input_batch.num_reqs : num_reqs_padded].zero_()
+            num_reqs_cap, capacity, _ = self._capacity_prerun_key
+            slot_mappings = self.block_tables.slot_mappings
+            if num_reqs_cap * capacity > input_batch.num_tokens:
+                # The capacity run left real slots in [num_tokens, capacity);
+                # the normal kernel path PAD-fills [num_tokens, max) via its
+                # trailing program, so match that persistent-buffer state.
+                slot_mappings[:, input_batch.num_tokens : num_reqs_cap * capacity].fill_(PAD_SLOT_ID)
+            return block_tables, slot_mappings[:, : input_batch.num_tokens_after_padding]
 
         block_tables = self.block_tables.gather_block_tables(
             input_batch.idx_mapping,
